@@ -14,6 +14,8 @@ export default function BookingForm({initialRoomId, initialDate}) {
   const [repeatWeekly, setRepeatWeekly] = useState(false);
   const [weeks, setWeeks] = useState(4);
   const [conflictModal, setConflictModal] = useState(null);
+  const [waitlistOffer, setWaitlistOffer] = useState(null);
+  const [joiningWaitlist, setJoiningWaitlist] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [message, setMessage] = useState('');
   const [isError, setIsError] = useState(false);
@@ -34,6 +36,7 @@ export default function BookingForm({initialRoomId, initialDate}) {
       setRepeatWeekly(false);
       setWeeks(4);
       setConflictModal(null);
+      setWaitlistOffer(null);
       setMessage('');
       setIsError(false);
     }
@@ -41,7 +44,10 @@ export default function BookingForm({initialRoomId, initialDate}) {
 
   const field = (name) => ({
     value: form[name],
-    onChange: (event) => setForm({...form, [name]: event.target.value}),
+    onChange: (event) => {
+      setWaitlistOffer(null);
+      setForm({...form, [name]: event.target.value});
+    },
   });
 
   const validateForm = () => {
@@ -59,6 +65,7 @@ export default function BookingForm({initialRoomId, initialDate}) {
 
   const sendBookingRequest = async (skipConflicts = false) => {
     setSubmitting(true);
+    setWaitlistOffer(null);
     setMessage('');
     setIsError(false);
     try {
@@ -88,6 +95,16 @@ export default function BookingForm({initialRoomId, initialDate}) {
       if (!response.ok) {
         setIsError(true);
         setMessage(result.error || 'Không thể đặt phòng');
+        if (response.status === 409 && !repeatWeekly) {
+          setWaitlistOffer({
+            roomId: form.roomId,
+            owner: form.owner,
+            title: form.title.trim(),
+            date: form.date,
+            startTime: form.startTime,
+            endTime: form.endTime,
+          });
+        }
         return;
       }
 
@@ -103,6 +120,34 @@ export default function BookingForm({initialRoomId, initialDate}) {
       setMessage('Có lỗi xảy ra khi đặt phòng');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleJoinWaitlist = async () => {
+    if (!waitlistOffer) return;
+    setJoiningWaitlist(true);
+    setMessage('');
+    setIsError(false);
+    try {
+      const response = await fetch('/api/waitlist', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify(waitlistOffer),
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        setIsError(true);
+        setMessage(result.error || 'Không thể vào danh sách chờ');
+        return;
+      }
+      setWaitlistOffer(null);
+      setIsError(false);
+      setMessage(`Đã vào danh sách chờ (vị trí #${result.position})`);
+    } catch {
+      setIsError(true);
+      setMessage('Có lỗi xảy ra khi vào danh sách chờ');
+    } finally {
+      setJoiningWaitlist(false);
     }
   };
 
@@ -188,6 +233,22 @@ export default function BookingForm({initialRoomId, initialDate}) {
           </button>
         </div>
         {message && <p className={`feedback ${isError ? 'error' : 'success'}`}>{message}</p>}
+        {waitlistOffer && (
+          <div className="waitlist-offer">
+            <p className="card-meta">
+              Bạn có thể xếp hàng chờ cho khung giờ {waitlistOffer.startTime}–{waitlistOffer.endTime} ngày{' '}
+              {formatDateVN(waitlistOffer.date)}.
+            </p>
+            <button
+              type="button"
+              className="btn-cancel"
+              disabled={joiningWaitlist}
+              onClick={handleJoinWaitlist}
+            >
+              {joiningWaitlist ? 'Đang xếp hàng...' : 'Vào danh sách chờ'}
+            </button>
+          </div>
+        )}
       </form>
 
       {conflictModal && (

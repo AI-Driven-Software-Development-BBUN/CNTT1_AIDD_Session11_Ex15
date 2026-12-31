@@ -1,21 +1,38 @@
 import {useCallback, useEffect, useState} from 'react';
 import {formatDateVN} from './date.js';
 
+const WAITLIST_STATUS_LABEL = {
+  waiting: 'Đang chờ',
+  promoted: 'Đã tới lượt',
+  cancelled: 'Đã rời hàng chờ',
+};
+
 export default function MyBookingsView() {
   const [bookings, setBookings] = useState([]);
+  const [waitlist, setWaitlist] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [confirmTarget, setConfirmTarget] = useState(null);
+  const [confirmWaitlistTarget, setConfirmWaitlistTarget] = useState(null);
   const [cancelling, setCancelling] = useState(false);
 
-  const loadBookings = useCallback(async () => {
+  const loadData = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const response = await fetch('/api/bookings?owner=Nam');
-      if (!response.ok) throw new Error('Không tải được lịch của tôi');
-      const data = await response.json();
-      setBookings(data);
+      const [bookingsRes, waitlistRes] = await Promise.all([
+        fetch('/api/bookings?owner=Nam'),
+        fetch('/api/waitlist?owner=Nam'),
+      ]);
+      if (!bookingsRes.ok) throw new Error('Không tải được lịch của tôi');
+      if (!waitlistRes.ok) throw new Error('Không tải được danh sách chờ');
+      const [bookingsData, waitlistData] = await Promise.all([
+        bookingsRes.json(),
+        waitlistRes.json(),
+      ]);
+      setBookings(bookingsData);
+      setWaitlist(waitlistData);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -24,13 +41,14 @@ export default function MyBookingsView() {
   }, []);
 
   useEffect(() => {
-    loadBookings();
-  }, [loadBookings]);
+    loadData();
+  }, [loadData]);
 
   const handleConfirmCancel = async (scope = 'single') => {
     if (!confirmTarget) return;
     setCancelling(true);
     setError('');
+    setNotice('');
     try {
       const response = await fetch(`/api/bookings/${confirmTarget.id}/cancel`, {
         method: 'PATCH',
@@ -39,13 +57,32 @@ export default function MyBookingsView() {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Không thể hủy lịch');
-      const cancelledIds = new Set(
-        Array.isArray(result.cancelledIds) ? result.cancelledIds : [confirmTarget.id],
-      );
-      setBookings((prev) =>
-        prev.map((item) => (cancelledIds.has(item.id) ? {...item, status: 'cancelled'} : item)),
-      );
+      const promotedCount = Array.isArray(result.promotedBookings) ? result.promotedBookings.length : 0;
+      if (promotedCount > 0) {
+        setNotice(`Đã hủy lịch và tự động chuyển lượt cho ${promotedCount} yêu cầu trong danh sách chờ.`);
+      }
       setConfirmTarget(null);
+      await loadData();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const handleConfirmLeaveWaitlist = async () => {
+    if (!confirmWaitlistTarget) return;
+    setCancelling(true);
+    setError('');
+    setNotice('');
+    try {
+      const response = await fetch(`/api/waitlist/${confirmWaitlistTarget.id}/cancel`, {
+        method: 'PATCH',
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Không thể rời hàng chờ');
+      setConfirmWaitlistTarget(null);
+      await loadData();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -58,6 +95,7 @@ export default function MyBookingsView() {
       <h1 className="page-title">Lịch của tôi</h1>
 
       {error && <p className="feedback error">{error}</p>}
+      {notice && <p className="feedback success">{notice}</p>}
 
       {loading ? (
         <p className="muted-text">Đang tải lịch đặt...</p>
@@ -88,6 +126,47 @@ export default function MyBookingsView() {
                       onClick={() => setConfirmTarget(booking)}
                     >
                       Hủy lịch
+                    </button>
+                  </div>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      <h2 className="section-subtitle">Danh sách chờ của tôi</h2>
+      {loading ? (
+        <p className="muted-text">Đang tải danh sách chờ...</p>
+      ) : waitlist.length === 0 ? (
+        <p className="muted-text">Chưa có yêu cầu chờ nào.</p>
+      ) : (
+        <div className="card-grid">
+          {waitlist.map((item) => {
+            const isWaiting = item.status === 'waiting';
+            return (
+              <article key={item.id} className="card">
+                <h2 className="card-title">{item.title}</h2>
+                <p className="card-meta">{item.roomName}</p>
+                <p className="card-meta">
+                  {formatDateVN(item.date)} · {item.startTime}–{item.endTime}
+                </p>
+                <div className="status-row">
+                  <span className={`status-badge ${item.status}`}>
+                    {WAITLIST_STATUS_LABEL[item.status] || item.status}
+                  </span>
+                  {isWaiting && item.position && (
+                    <span className="series-badge">Vị trí #{item.position}</span>
+                  )}
+                </div>
+                {isWaiting && (
+                  <div className="card-actions">
+                    <button
+                      type="button"
+                      className="btn-cancel"
+                      onClick={() => setConfirmWaitlistTarget(item)}
+                    >
+                      Rời hàng chờ
                     </button>
                   </div>
                 )}
@@ -151,6 +230,49 @@ export default function MyBookingsView() {
                   {cancelling ? 'Đang hủy...' : 'Xác nhận hủy'}
                 </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmWaitlistTarget && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onClick={() => !cancelling && setConfirmWaitlistTarget(null)}
+        >
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="leave-waitlist-dialog-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id="leave-waitlist-dialog-title" className="modal-title">
+              Xác nhận rời hàng chờ
+            </h2>
+            <p className="modal-body">
+              Bạn có chắc muốn rời danh sách chờ cho &ldquo;{confirmWaitlistTarget.title}&rdquo; tại{' '}
+              {confirmWaitlistTarget.roomName} vào {formatDateVN(confirmWaitlistTarget.date)} (
+              {confirmWaitlistTarget.startTime}–{confirmWaitlistTarget.endTime})?
+            </p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={cancelling}
+                onClick={() => setConfirmWaitlistTarget(null)}
+              >
+                Quay lại
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={cancelling}
+                onClick={handleConfirmLeaveWaitlist}
+              >
+                {cancelling ? 'Đang xử lý...' : 'Xác nhận rời'}
+              </button>
             </div>
           </div>
         </div>
