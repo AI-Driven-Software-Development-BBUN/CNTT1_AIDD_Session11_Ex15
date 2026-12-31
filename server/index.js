@@ -217,6 +217,93 @@ createServer(async (request, response) => {
 
     return send(response, 200, {ok: true, id: bookingId, status: 'cancelled', cancelledIds});
   }
+  const getWaitlistPosition = (roomId, date, waitlistId) => {
+    const waitingIds = db
+      .prepare("SELECT id FROM waitlist WHERE room_id = ? AND date = ? AND status = 'waiting' ORDER BY id ASC")
+      .all(roomId, date);
+    const index = waitingIds.findIndex((item) => item.id === waitlistId);
+    return index === -1 ? null : index + 1;
+  };
+
+  if (request.method === 'GET' && url.pathname === '/api/waitlist') {
+    const owner = url.searchParams.get('owner');
+    const roomIdParam = url.searchParams.get('roomId');
+    const dateParam = url.searchParams.get('date');
+
+    const conditions = [];
+    const params = [];
+    if (owner) {
+      conditions.push('w.owner = ?');
+      params.push(owner);
+    }
+    if (roomIdParam) {
+      conditions.push('w.room_id = ?');
+      params.push(Number(roomIdParam));
+    }
+    if (dateParam) {
+      conditions.push('w.date = ?');
+      params.push(dateParam);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = db
+      .prepare(
+        `SELECT w.id, w.room_id AS roomId, r.name AS roomName, w.owner, w.title, w.date,
+                w.start_time AS startTime, w.end_time AS endTime, w.status,
+                w.promoted_booking_id AS promotedBookingId, w.created_at AS createdAt
+         FROM waitlist w
+         JOIN rooms r ON r.id = w.room_id
+         ${whereClause}
+         ORDER BY w.date ASC, w.id ASC`,
+      )
+      .all(...params);
+
+    const enriched = rows.map((row) => ({
+      ...row,
+      position: row.status === 'waiting' ? getWaitlistPosition(row.roomId, row.date, row.id) : null,
+    }));
+    return send(response, 200, enriched);
+  }
+
+  if (request.method === 'POST' && url.pathname === '/api/waitlist') {
+    let raw = '';
+    for await (const chunk of request) raw += chunk;
+    const {roomId, owner, title, date, startTime, endTime} = JSON.parse(raw);
+
+    const isValidDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date);
+    if (!roomId || !owner || !title || !String(title).trim() || !isValidDate || !startTime || !endTime || endTime <= startTime) {
+      return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
+    }
+
+    const clash = db
+      .prepare("SELECT id FROM bookings WHERE room_id = ? AND date = ? AND status = 'booked' AND start_time < ? AND end_time > ?")
+      .get(roomId, date, endTime, startTime);
+    if (!clash) {
+      return send(response, 409, {error: 'Khung giờ này đang trống, bạn có thể đặt trực tiếp'});
+    }
+
+    const info = db
+      .prepare(
+        "INSERT INTO waitlist (room_id, owner, title, date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, ?, 'waiting')",
+      )
+      .run(Number(roomId), owner, String(title).trim(), date, startTime, endTime);
+    const id = Number(info.lastInsertRowid);
+    const position = getWaitlistPosition(Number(roomId), date, id);
+    return send(response, 201, {ok: true, id, status: 'waiting', position});
+  }
+
+  const waitlistCancelMatch = url.pathname.match(/^\/api\/waitlist\/(\d+)\/cancel$/);
+  if ((request.method === 'PATCH' || request.method === 'POST') && waitlistCancelMatch) {
+    const waitlistId = Number(waitlistCancelMatch[1]);
+    const existing = db.prepare('SELECT id, status FROM waitlist WHERE id = ?').get(waitlistId);
+    if (!existing) return send(response, 404, {error: 'Không tìm thấy yêu cầu chờ'});
+
+    if (existing.status === 'waiting') {
+      db.prepare("UPDATE waitlist SET status = 'cancelled' WHERE id = ?").run(waitlistId);
+    }
+    return send(response, 200, {ok: true, id: waitlistId, status: 'cancelled'});
+  }
+
   if (url.pathname.startsWith('/api/')) {
     return send(response, 404, {error: 'Không tìm thấy'});
   }
