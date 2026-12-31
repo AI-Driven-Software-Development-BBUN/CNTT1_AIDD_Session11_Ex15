@@ -182,6 +182,56 @@ createServer(async (request, response) => {
     });
   }
 
+  const promoteWaitlistForSlot = (cancelledSlot) => {
+    const candidates = db
+      .prepare(
+        `SELECT id, room_id AS roomId, owner, title, date, start_time AS startTime, end_time AS endTime
+         FROM waitlist
+         WHERE room_id = ? AND date = ? AND status = 'waiting' AND start_time < ? AND end_time > ?
+         ORDER BY id ASC`,
+      )
+      .all(cancelledSlot.roomId, cancelledSlot.date, cancelledSlot.endTime, cancelledSlot.startTime);
+
+    const hasBookingClash = db.prepare(
+      "SELECT id FROM bookings WHERE room_id = ? AND date = ? AND status = 'booked' AND start_time < ? AND end_time > ?",
+    );
+    const insertBooking = db.prepare(
+      "INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, ?, 'booked')",
+    );
+    const markPromoted = db.prepare(
+      "UPDATE waitlist SET status = 'promoted', promoted_booking_id = ? WHERE id = ?",
+    );
+
+    const promoted = [];
+    for (const candidate of candidates) {
+      const clash = hasBookingClash.get(candidate.roomId, candidate.date, candidate.endTime, candidate.startTime);
+      if (clash) continue;
+
+      const info = insertBooking.run(
+        candidate.roomId,
+        candidate.owner,
+        candidate.title,
+        candidate.date,
+        candidate.startTime,
+        candidate.endTime,
+      );
+      const newBookingId = Number(info.lastInsertRowid);
+      markPromoted.run(newBookingId, candidate.id);
+      promoted.push({
+        id: newBookingId,
+        waitlistId: candidate.id,
+        roomId: candidate.roomId,
+        owner: candidate.owner,
+        title: candidate.title,
+        date: candidate.date,
+        startTime: candidate.startTime,
+        endTime: candidate.endTime,
+        status: 'booked',
+      });
+    }
+    return promoted;
+  };
+
   const cancelMatch = url.pathname.match(/^\/api\/bookings\/(\d+)\/cancel$/);
   if ((request.method === 'PATCH' || request.method === 'POST') && cancelMatch) {
     const bookingId = Number(cancelMatch[1]);
@@ -193,29 +243,47 @@ createServer(async (request, response) => {
       if (parsed?.scope === 'following') scope = 'following';
     }
 
-    const existing = db.prepare('SELECT id, status, series_id AS seriesId, date FROM bookings WHERE id = ?').get(bookingId);
+    const existing = db
+      .prepare(
+        'SELECT id, status, series_id AS seriesId, room_id AS roomId, date, start_time AS startTime, end_time AS endTime FROM bookings WHERE id = ?',
+      )
+      .get(bookingId);
     if (!existing) return send(response, 404, {error: 'Không tìm thấy lịch đặt'});
 
     let cancelledIds = [];
-    if (scope === 'following' && existing.seriesId) {
-      cancelledIds = db
-        .prepare("SELECT id FROM bookings WHERE series_id = ? AND date >= ? AND status = 'booked' ORDER BY date ASC, id ASC")
-        .all(existing.seriesId, existing.date)
-        .map((row) => row.id);
-      if (cancelledIds.length > 0) {
-        db.prepare("UPDATE bookings SET status = 'cancelled' WHERE series_id = ? AND date >= ? AND status = 'booked'").run(
-          existing.seriesId,
-          existing.date,
-        );
-      }
-    } else {
-      if (existing.status === 'booked') {
+    let promotedBookings = [];
+    db.exec('BEGIN');
+    try {
+      let cancelledSlots = [];
+      if (scope === 'following' && existing.seriesId) {
+        cancelledSlots = db
+          .prepare(
+            "SELECT id, room_id AS roomId, date, start_time AS startTime, end_time AS endTime FROM bookings WHERE series_id = ? AND date >= ? AND status = 'booked' ORDER BY date ASC, id ASC",
+          )
+          .all(existing.seriesId, existing.date);
+        cancelledIds = cancelledSlots.map((row) => row.id);
+        if (cancelledIds.length > 0) {
+          db.prepare("UPDATE bookings SET status = 'cancelled' WHERE series_id = ? AND date >= ? AND status = 'booked'").run(
+            existing.seriesId,
+            existing.date,
+          );
+        }
+      } else if (existing.status === 'booked') {
         db.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").run(bookingId);
         cancelledIds = [bookingId];
+        cancelledSlots = [existing];
       }
+
+      for (const slot of cancelledSlots) {
+        promotedBookings.push(...promoteWaitlistForSlot(slot));
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
     }
 
-    return send(response, 200, {ok: true, id: bookingId, status: 'cancelled', cancelledIds});
+    return send(response, 200, {ok: true, id: bookingId, status: 'cancelled', cancelledIds, promotedBookings});
   }
   const getWaitlistPosition = (roomId, date, waitlistId) => {
     const waitingIds = db
